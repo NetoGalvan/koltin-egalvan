@@ -1,0 +1,136 @@
+version: '3.8'
+
+services:
+  # PostgreSQL Database
+  db:
+    image: postgres:16-alpine
+    container_name: koltin-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: koltin_db
+      POSTGRES_USER: koltin_user
+      POSTGRES_PASSWORD: koltin_password
+    ports:
+      - "5435:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+    networks:
+      - koltin_network
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U koltin_user -d koltin_db"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+  # Backend Laravel API
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: koltin-backend
+    restart: unless-stopped
+    working_dir: /var/www
+    volumes:
+      - ./backend:/var/www
+      - ./backend/.env:/var/www/.env
+    env_file:
+      - ./backend/.env
+    ports:
+      - "8000:8000"
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - koltin_network
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8000/api/health"]
+      start_period: 30s
+    command: >
+      sh -c "composer install --no-interaction &&
+             php artisan key:generate --force &&
+             php artisan config:clear &&
+             php artisan cache:clear &&
+             php artisan migrate --force &&
+             php artisan serve --host=0.0.0.0 --port=8000"
+
+  # Reverb WebSocket Server (Separate service for better management)
+  reverb:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: koltin-reverb
+    restart: unless-stopped
+    working_dir: /var/www
+    volumes:
+      - ./backend:/var/www
+      - ./backend/.env:/var/www/.env
+    environment:
+      - REVERB_APP_ID=koltin-app
+      - REVERB_APP_KEY=koltin-key
+      - REVERB_APP_SECRET=koltin-secret
+      - REVERB_HOST=0.0.0.0
+      - REVERB_PORT=8080
+    ports:
+      - "8080:8080"
+    depends_on:
+      backend:
+        condition: service_started
+    networks:
+      - koltin_network
+    command: php artisan reverb:start --host=0.0.0.0 --port=8080
+
+  # Queue Worker (Separate service for processing jobs)
+  queue:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: koltin-queue
+    restart: unless-stopped
+    working_dir: /var/www
+    volumes:
+      - ./backend:/var/www
+      - ./backend/.env:/var/www/.env
+    environment:
+      - DB_HOST=db
+      - DB_DATABASE=koltin_db
+      - DB_USERNAME=koltin_user
+      - DB_PASSWORD=koltin_password
+      - QUEUE_CONNECTION=database
+      - BROADCAST_CONNECTION=reverb
+      - REVERB_HOST=koltin-reverb
+      - REVERB_PORT=8080
+      - REVERB_APP_ID=koltin-app
+      - REVERB_APP_KEY=koltin-key
+      - REVERB_APP_SECRET=koltin-secret
+    depends_on:
+      db:
+        condition: service_healthy
+    networks:
+      - koltin_network
+    command: php artisan queue:work --verbose --tries=3 --timeout=90
+
+  # Frontend React
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: koltin-frontend
+    restart: unless-stopped
+    working_dir: /app
+    volumes:
+      - ./frontend:/app
+      - /app/node_modules
+    ports:
+      - "5173:5173"
+    env_file:
+      - ./frontend/.env
+    networks:
+      - koltin_network
+    command: npm run dev -- --host 0.0.0.0
+
+networks:
+  koltin_network:
+    driver: bridge
+
+volumes:
+  postgres_data:
+    driver: local
